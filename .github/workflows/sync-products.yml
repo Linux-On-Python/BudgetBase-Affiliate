@@ -1,0 +1,61 @@
+# Keeps products-en.json and products-es.json up to date from your Google Sheet.
+# Runs by itself every 6 hours, and you can also run it by hand:
+# GitHub > Actions > "Sync products from Google Sheet" > Run workflow.
+name: Sync products from Google Sheet
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Replace the files even if many products disappeared"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-products
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the website files
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build the product files
+        id: build
+        continue-on-error: true
+        env:
+          FORCE: ${{ inputs.force }}
+        run: node sync-products.mjs
+
+      - name: Save the files if they changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in products-en.json products-es.json; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "No changes to save."
+          else
+            git commit -m "Update products from Google Sheet"
+            git pull --rebase
+            git push
+          fi
+
+      - name: Show a red mark if something was wrong
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "The sheet looked wrong, so at least one file was not updated. Open the 'Build the product files' step to see why."
+          exit 1
