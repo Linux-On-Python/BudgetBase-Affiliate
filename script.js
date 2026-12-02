@@ -14,12 +14,26 @@ const SHEET_TABS = {
   es: "Sheet2"
 };
 
+// OPTIONAL: if you use File > Share > Publish to web > CSV, paste the two
+// links here and they will be used instead of the default. Leave "" to use
+// the default (the sheet must be shared as "Anyone with the link: Viewer").
+const PUBLISHED_CSV = {
+  en: "",
+  es: ""
+};
+
+// Only links to these websites are shown as products. This keeps strange
+// links (for example, from a wrong row in the sheet) off your website.
+const ALLOWED_LINK_HOSTS = ["temu.com", "temu.to"];
+
 // How many products to show on each page
 const PRODUCTS_PER_PAGE = 20;
 
 // The language comes from <html lang="..."> in each page (en or es)
 const LANG = (document.documentElement.lang || "en").toLowerCase().startsWith("es") ? "es" : "en";
-const API_URL = `https://opensheet.elk.sh/${SHEET_ID}/${encodeURIComponent(SHEET_TABS[LANG])}`;
+// Google's own CSV address for the tab (no third-party service in between)
+const API_URL = PUBLISHED_CSV[LANG] ||
+  `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(SHEET_TABS[LANG])}`;
 
 // ----- TEXTS -----
 const TEXTS = {
@@ -179,9 +193,60 @@ function getField(row, aliases, position) {
   return values[position] ? String(values[position]).trim() : "";
 }
 
-// Only allow normal web links
+// Only allow secure links that go to Temu
 function safeUrl(url) {
-  return /^https?:\/\//i.test(url) ? url : "#";
+  try {
+    const parsed = new URL(String(url || "").trim());
+    if (parsed.protocol !== "https:") return "#";
+    const host = parsed.hostname.toLowerCase();
+    const ok = ALLOWED_LINK_HOSTS.some(allowed => host === allowed || host.endsWith("." + allowed));
+    return ok ? parsed.href : "#";
+  } catch (error) {
+    return "#";
+  }
+}
+
+// Reads CSV text (handles quotes, commas and line breaks inside cells)
+function parseCSV(text) {
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell); cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell); cell = "";
+      rows.push(row); row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter(r => r.some(c => c.trim() !== ""));
+}
+
+// Turns CSV rows into objects like { "IMAGE URL": "...", NAME: "..." }
+function csvToRows(text) {
+  const table = parseCSV(text);
+  if (table.length === 0) return [];
+  const headers = table[0];
+  return table.slice(1).map(cells => {
+    const obj = {};
+    headers.forEach((header, index) => { obj[header] = cells[index] || ""; });
+    return obj;
+  });
 }
 
 function getParams() {
@@ -466,57 +531,126 @@ function goToPage(page) {
 }
 
 // ----- DATA LOADING -----
+// The product list is looked for in this order. The first source that
+// gives at least one valid product is used; if it fails, the next one runs:
+//   1) products-en.json / products-es.json   (your own files on GitHub,
+//      refreshed automatically from the Google Sheet)
+//   2) the Google Sheet itself, read live
+//   3) the last good list saved in the visitor's own browser
+
+const LOCAL_JSON_URL = `products-${LANG}.json`;
+const SAVED_COPY_KEY = `budgetbase_products_${LANG}`;
+
+// Source 1: the JSON file in the website folder
+async function fetchLocalJson() {
+  const response = await fetch(LOCAL_JSON_URL, { cache: "no-cache" });
+  if (!response.ok) throw new Error("products file: HTTP " + response.status);
+  const data = await response.json();
+  if (!Array.isArray(data)) throw new Error("products file is not a list");
+  return data;
+}
+
+// Source 2: the Google Sheet (CSV)
+async function fetchGoogleSheet() {
+  const response = await fetch(API_URL);
+  if (!response.ok) throw new Error("Google Sheets: HTTP " + response.status);
+  return csvToRows(await response.text());
+}
+
+// Source 3: the copy saved in this browser the last time things worked
+async function readSavedCopy() {
+  const raw = localStorage.getItem(SAVED_COPY_KEY);
+  const data = raw ? JSON.parse(raw) : null;
+  if (!Array.isArray(data)) throw new Error("no saved copy");
+  return data;
+}
+
+function saveCopy(rows) {
+  try {
+    localStorage.setItem(SAVED_COPY_KEY, JSON.stringify(rows));
+  } catch (error) {
+    // Private mode or full storage: just skip saving
+  }
+}
+
+// Turns sheet/JSON rows into products (skips anything that is not valid)
+function rowsToProducts(rows) {
+  return rows
+    .map(row => {
+      const title = getField(row, COLUMN_ALIASES.title, 1);
+      const categoryRaw = getField(row, COLUMN_ALIASES.category, 3);
+      const category = resolveCategory(categoryRaw);
+      return {
+        imageUrl: getField(row, COLUMN_ALIASES.image, 0),
+        title: title,
+        affiliateUrl: safeUrl(getField(row, COLUMN_ALIASES.link, 2)),
+        categoryKey: category.id,
+        categoryLabel: category.label,
+        searchText: normalizeText(`${title} ${category.label} ${categoryRaw}`)
+      };
+    })
+    // Skip empty rows and links that do not go to Temu
+    .filter(product => product.title && product.affiliateUrl !== "#")
+    // Newest products (bottom of the list) first
+    .reverse();
+}
+
+function showCatalog() {
+  // Helps you spot a category typed in the sheet that has no button
+  if (unknownCategories.size > 0) {
+    console.warn("Categories not in CATEGORY_CONFIG (shown only under 'All'):", Array.from(unknownCategories));
+  }
+
+  buildCategories();
+
+  // Restore category and page from the URL (?cat=home&page=2)
+  const params = getParams();
+  const urlCategory = params.get("cat");
+  if (urlCategory && categories.some(cat => cat.key === urlCategory)) {
+    activeCategory = urlCategory;
+  }
+  const urlPage = parseInt(params.get("page"), 10);
+  currentPage = urlPage > 0 ? urlPage : 1;
+
+  applyFilters(true);
+}
 
 async function loadProducts() {
   setMessage(T.loading, false);
 
-  try {
-    const response = await fetch(API_URL);
-    if (!response.ok) throw new Error("Could not fetch data from the API");
+  const sources = [
+    { name: "products file", get: fetchLocalJson, save: true },
+    { name: "Google Sheets", get: fetchGoogleSheet, save: true },
+    { name: "saved copy", get: readSavedCopy, save: false }
+  ];
 
-    const rows = await response.json();
+  let sourceWorkedButEmpty = false;
 
-    allProducts = rows
-      .map(row => {
-        const title = getField(row, COLUMN_ALIASES.title, 1);
-        const categoryRaw = getField(row, COLUMN_ALIASES.category, 3);
-        const category = resolveCategory(categoryRaw);
-        return {
-          imageUrl: getField(row, COLUMN_ALIASES.image, 0),
-          title: title,
-          affiliateUrl: safeUrl(getField(row, COLUMN_ALIASES.link, 2)),
-          categoryKey: category.id,
-          categoryLabel: category.label,
-          searchText: normalizeText(`${title} ${category.label} ${categoryRaw}`)
-        };
-      })
-      // Skip empty rows
-      .filter(product => product.title && product.affiliateUrl !== "#")
-      // Newest products (bottom of the sheet) first
-      .reverse();
+  for (const source of sources) {
+    try {
+      const rows = await source.get();
+      const products = rowsToProducts(rows);
 
-    // Helps you spot a category typed in the sheet that has no button
-    if (unknownCategories.size > 0) {
-      console.warn("Categories not in CATEGORY_CONFIG (shown only under 'All'):", Array.from(unknownCategories));
+      if (products.length === 0) {
+        sourceWorkedButEmpty = true;
+        console.warn(`BudgetBase: ${source.name} had no valid products, trying the next source.`);
+        continue;
+      }
+
+      allProducts = products;
+      if (source.save) saveCopy(rows);
+      if (source.name !== "products file") {
+        console.warn(`BudgetBase: products loaded from the ${source.name}.`);
+      }
+      showCatalog();
+      return;
+    } catch (error) {
+      console.warn(`BudgetBase: could not use the ${source.name}.`, error);
     }
-
-    buildCategories();
-
-    // Restore category and page from the URL (?cat=home&page=2)
-    const params = getParams();
-    const urlCategory = params.get("cat");
-    if (urlCategory && categories.some(cat => cat.key === urlCategory)) {
-      activeCategory = urlCategory;
-    }
-    const urlPage = parseInt(params.get("page"), 10);
-    currentPage = urlPage > 0 ? urlPage : 1;
-
-    applyFilters(true);
-
-  } catch (error) {
-    console.error("Error loading the Google Sheet:", error);
-    setMessage(T.error, false);
   }
+
+  // Every source failed
+  setMessage(sourceWorkedButEmpty ? T.empty : T.error, false);
 }
 
 // Load data when the page starts
